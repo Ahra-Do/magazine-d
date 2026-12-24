@@ -207,7 +207,7 @@ async function readerResponse(event, url) {
       'Referrer-Policy': 'no-referrer',
       'X-Robots-Tag': 'noindex, nofollow, noarchive, noimageindex'
     };
-    if (file.mime.startsWith('text/html')) headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'";
+    if (file.mime.startsWith('text/html')) headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; frame-src https://www.youtube-nocookie.com; base-uri 'self'; form-action 'self'";
     let body = plaintext;
     if (file.mime.startsWith('text/html') && bridge) {
       const html = new TextDecoder('utf-8', { fatal: true }).decode(plaintext);
