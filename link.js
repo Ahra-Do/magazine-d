@@ -36,6 +36,7 @@
   const base = new URL('./', location.href);
   const workerURL = new URL('vault-worker.js', base);
   const sessionBytes = crypto.getRandomValues(new Uint8Array(24));
+  const STORE_KEY = 'ardong-key:' + base.pathname;
   const session = base64url(sessionBytes);
   const navigationProof = base64url(crypto.getRandomValues(new Uint8Array(24)));
   const pendingProofs = new Set([navigationProof]);
@@ -156,12 +157,14 @@
     }
     const fragment = new URLSearchParams(location.hash.slice(1));
     key = fragment.get('k');
+    let storedKey = false;
+    if (!key) { try { key = sessionStorage.getItem(STORE_KEY); storedKey = !!key; } catch (_) {} }
     if (!key || !/^[A-Za-z0-9_-]{43}$/.test(key)) {
       showError('전달받은 전체 링크로 열어 주세요.\n주소의 # 뒤에 있는 내용까지 필요합니다.');
       return;
     }
     const inApp = /KAKAOTALK|Instagram|FBAN|FBAV|FB_IAB|Line\/|NAVER\(inapp|DaumApps|everytimeApp|Whale\/.*inapp/i.test(navigator.userAgent);
-    if (!navigator.serviceWorker || !window.crypto || !crypto.subtle || inApp || fragment.get('direct') === '1') {
+    if (!navigator.serviceWorker || !window.crypto || !crypto.subtle || inApp || storedKey || fragment.get('direct') === '1') {
       try { await startWithoutWorker(); } catch (error) { fallbackFailed(error); }
       return;
     }
@@ -384,22 +387,25 @@
         a.setAttribute('data-vault-hash', target.hash || '');
       }
     }
-    const page = URL.createObjectURL(new Blob(['<!doctype html>\n' + doc.documentElement.outerHTML], { type: 'text/html' }));
-    reader.addEventListener('load', () => {
-      gate.hidden = true; reader.hidden = false;
-      const view = reader.contentDocument;
-      view.addEventListener('click', event => {
-        const a = event.target.closest && event.target.closest('a[data-vault-page]');
-        if (!a) return;
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        fallbackPage(a.getAttribute('data-vault-page'), a.getAttribute('data-vault-hash')).catch(fallbackFailed);
-      }, true);
-      fallbackPhotos(view);
-      fallbackFonts(view).catch(() => {});
-    }, { once: true });
+    // Write the magazine straight into this page. Some in-app browsers (KakaoTalk on
+    // iOS) refuse to load blob: documents in frames, so no iframe is used here.
     step('4/4 화면 여는 중');
-    reader.src = page + (hash || '');
+    try { sessionStorage.setItem(STORE_KEY, key); } catch (_) {}
+    gate.hidden = true;
+    if (typeof hash === 'string') history.replaceState(null, '', location.pathname + location.search + (hash || ''));
+    document.open();
+    document.write('<!doctype html>\n' + doc.documentElement.outerHTML);
+    document.close();
+    const view = document;
+    view.addEventListener('click', event => {
+      const a = event.target.closest && event.target.closest('a[data-vault-page]');
+      if (!a) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      fallbackPage(a.getAttribute('data-vault-page'), a.getAttribute('data-vault-hash')).catch(() => {});
+    }, true);
+    fallbackPhotos(view);
+    fallbackFonts(view).catch(() => {});
   }
 
   function fallbackPhotos(view) {
@@ -477,7 +483,9 @@
     const manifest = JSON.parse(new TextDecoder().decode(await fallbackDecrypt(config.manifest, '__manifest__')));
     step('3/4 페이지 준비 중');
     fallbackState.files = manifest.files;
-    const start = new URLSearchParams(location.hash.slice(1)).get('page');
+    const params = new URLSearchParams(location.hash.slice(1));
+    let start = params.get('page');
+    if (!start && !params.get('k') && /^#[A-Za-z0-9_-]{1,40}$/.test(location.hash)) start = location.hash.slice(1);
     await fallbackPage(manifest.entry || 'index.html', start && /^[A-Za-z0-9_-]{1,40}$/.test(start) ? '#' + start : '');
   }
 
