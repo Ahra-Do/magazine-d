@@ -34,6 +34,17 @@
   }
   setTimeout(() => { if (!gate.hidden) offerExternal(); }, 12000);
   const base = new URL('./', location.href);
+  // Anonymous open counter: one GoatCounter pixel per opened magazine. Only the edition
+  // name is sent; the key stays in the URL fragment and this page sends no referrer.
+  let counted = false;
+  function countOpen() {
+    if (counted) return;
+    counted = true;
+    try {
+      const edition = location.hostname !== 'ahra-do.github.io' ? '/test' : (/\/ig\/$/.test(base.pathname) ? '/ig' : '/main');
+      new Image().src = 'https://ardong.goatcounter.com/count?p=' + encodeURIComponent(edition) + '&rnd=' + Math.random().toString(36).slice(2);
+    } catch (_) {}
+  }
   const workerURL = new URL('vault-worker.js', base);
   const sessionBytes = crypto.getRandomValues(new Uint8Array(24));
   const STORE_KEY = 'ardong-key:' + base.pathname;
@@ -180,7 +191,7 @@
     const result = await unlock();
     const entry = result.entry;
     if (typeof entry !== 'string' || entry.startsWith('/') || entry.includes('..') || /[?#\\]/.test(entry)) throw new Error('ENTRY');
-    reader.addEventListener('load', () => { gate.hidden = true; reader.hidden = false; }, { once: true });
+    reader.addEventListener('load', () => { gate.hidden = true; reader.hidden = false; countOpen(); }, { once: true });
     const entryURL = new URL(`reader/${session}/${entry.split('/').map(encodeURIComponent).join('/')}`, base);
     entryURL.searchParams.set('open', navigationProof);
     reader.src = entryURL.href;
@@ -396,6 +407,7 @@
     document.open();
     document.write('<!doctype html>\n' + doc.documentElement.outerHTML);
     document.close();
+    countOpen();
     const view = document;
     view.addEventListener('click', event => {
       const a = event.target.closest && event.target.closest('a[data-vault-page]');
