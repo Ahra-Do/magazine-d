@@ -122,7 +122,7 @@
   }
 
   async function start() {
-    if (!window.isSecureContext || !navigator.serviceWorker || !crypto.subtle) {
+    if (!window.isSecureContext || !crypto.subtle) {
       showError('이 브라우저에서는 링크를 열 수 없습니다.\nSafari 또는 Chrome에서 전체 링크를 열어 주세요.');
       return;
     }
@@ -130,6 +130,10 @@
     key = fragment.get('k');
     if (!key || !/^[A-Za-z0-9_-]{43}$/.test(key)) {
       showError('전달받은 전체 링크로 열어 주세요.\n주소의 # 뒤에 있는 내용까지 필요합니다.');
+      return;
+    }
+    if (!navigator.serviceWorker || fragment.get('direct') === '1') {
+      await startWithoutWorker();
       return;
     }
     const response = await fetch(new URL('config.json', base), { cache: 'no-store', credentials: 'omit' });
@@ -151,6 +155,132 @@
     }, 45000);
   }
 
+
+  // ---- Fallback for in-app browsers (KakaoTalk, Instagram, ...) -----------------
+  // Their web views have no service workers, so decrypt in this page instead and
+  // show the magazine from blob: URLs. Photos are decrypted progressively,
+  // visible pages first.
+  const BLANK = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  let fallbackState;
+
+  async function fallbackDecrypt(cipher, name) {
+    const response = await fetch(new URL(cipher, base), { cache: 'force-cache', credentials: 'omit' });
+    if (!response.ok) throw new Error('FETCH');
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.length < 28) throw new Error('CIPHER');
+    return crypto.subtle.decrypt({
+      name: 'AES-GCM', iv: bytes.subarray(0, 12), tagLength: 128,
+      additionalData: new TextEncoder().encode(`ARDONG-LINK-V1:${config.build}:${name}`)
+    }, fallbackState.key, bytes.subarray(12));
+  }
+
+  function fallbackResolve(fromPath, ref) {
+    if (!ref || /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(ref)) return null;
+    try {
+      const url = new URL(ref, 'https://vault.invalid/' + fromPath);
+      if (url.origin !== 'https://vault.invalid') return null;
+      const path = decodeURIComponent(url.pathname.slice(1));
+      return Object.prototype.hasOwnProperty.call(fallbackState.files, path) ? { path, hash: url.hash } : null;
+    } catch (_) { return null; }
+  }
+
+  async function fallbackBlob(path) {
+    const cached = fallbackState.blobs.get(path);
+    if (cached) return cached;
+    const promise = (async () => {
+      const file = fallbackState.files[path];
+      let body = await fallbackDecrypt(file.cipher, path);
+      if (file.mime.startsWith('text/css')) {
+        let css = new TextDecoder().decode(body);
+        const refs = [...new Set([...css.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/gi)].map(m => m[1]))];
+        for (const ref of refs) {
+          const target = fallbackResolve(path, ref);
+          if (target) css = css.split(ref).join(await fallbackBlob(target.path));
+        }
+        body = css;
+      }
+      return URL.createObjectURL(new Blob([body], { type: file.mime }));
+    })();
+    fallbackState.blobs.set(path, promise);
+    return promise;
+  }
+
+  async function fallbackPage(path, hash) {
+    const file = fallbackState.files[path];
+    const html = new TextDecoder().decode(await fallbackDecrypt(file.cipher, path));
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    for (const node of doc.querySelectorAll('link[href], script[src]')) {
+      const attr = node.hasAttribute('src') ? 'src' : 'href';
+      const target = fallbackResolve(path, node.getAttribute(attr));
+      if (target) node.setAttribute(attr, await fallbackBlob(target.path));
+    }
+    for (const img of doc.querySelectorAll('img[src]')) {
+      const target = fallbackResolve(path, img.getAttribute('src'));
+      if (!target) continue;
+      img.setAttribute('data-vault', target.path);
+      img.setAttribute('src', BLANK);
+      img.removeAttribute('loading');
+    }
+    for (const a of doc.querySelectorAll('a[href]')) {
+      const target = fallbackResolve(path, a.getAttribute('href'));
+      if (target && fallbackState.files[target.path].mime.startsWith('text/html')) {
+        a.setAttribute('data-vault-page', target.path);
+        a.setAttribute('data-vault-hash', target.hash || '');
+      }
+    }
+    const page = URL.createObjectURL(new Blob(['<!doctype html>\n' + doc.documentElement.outerHTML], { type: 'text/html' }));
+    reader.addEventListener('load', () => {
+      gate.hidden = true; reader.hidden = false;
+      const view = reader.contentDocument;
+      view.addEventListener('click', event => {
+        const a = event.target.closest && event.target.closest('a[data-vault-page]');
+        if (!a) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        fallbackPage(a.getAttribute('data-vault-page'), a.getAttribute('data-vault-hash')).catch(fallbackFailed);
+      }, true);
+      fallbackPhotos(view);
+    }, { once: true });
+    reader.src = page + (hash || '');
+  }
+
+  function fallbackPhotos(view) {
+    const pending = new Set(view.querySelectorAll('img[data-vault]'));
+    const generation = fallbackState.generation = (fallbackState.generation || 0) + 1;
+    function pick() {
+      for (const img of pending) if (img.getClientRects().length) { pending.delete(img); return img; }
+      const first = pending.values().next().value;
+      if (first) pending.delete(first);
+      return first;
+    }
+    async function run() {
+      for (let img = pick(); img && generation === fallbackState.generation; img = pick()) {
+        try { img.src = await fallbackBlob(img.getAttribute('data-vault')); } catch (_) {}
+      }
+    }
+    for (let i = 0; i < 4; i++) run();
+  }
+
+  function fallbackFailed() {
+    showError('콘텐츠를 불러오지 못했습니다.\n연결을 확인한 뒤 다시 열어 주세요.');
+  }
+
+  async function startWithoutWorker() {
+    if (!crypto.subtle) throw new Error('CRYPTO');
+    if (!config) {
+      const response = await fetch(new URL('config.json', base), { cache: 'no-store', credentials: 'omit' });
+      if (!response.ok) throw new Error('CONFIG');
+      config = await response.json();
+    }
+    const raw = Uint8Array.from(atob(key.replaceAll('-', '+').replaceAll('_', '/') + '='), c => c.charCodeAt(0));
+    fallbackState = { blobs: new Map(), files: {} };
+    fallbackState.key = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['decrypt']);
+    const manifest = JSON.parse(new TextDecoder().decode(await fallbackDecrypt(config.manifest, '__manifest__')));
+    fallbackState.files = manifest.files;
+    const start = new URLSearchParams(location.hash.slice(1)).get('page');
+    await fallbackPage(manifest.entry || 'index.html', start && /^[A-Za-z0-9_-]{1,40}$/.test(start) ? '#' + start : '');
+  }
+
   retry.addEventListener('click', () => location.reload());
   window.addEventListener('pageshow', event => {
     if (event.persisted && key && config && registration) unlock().catch(() => {});
@@ -158,5 +288,9 @@
   navigator.serviceWorker?.addEventListener('controllerchange', () => {
     if (key && config && registration && reader.hasAttribute('src')) unlock().catch(() => {});
   });
-  start().catch(() => showError('전체 링크와 인터넷 연결을 확인한 뒤 다시 열어 주세요.'));
+  start().catch(() => {
+    // If the service-worker path fails, try decrypting directly in this page once.
+    if (key && !fallbackState) startWithoutWorker().catch(() => showError('전체 링크와 인터넷 연결을 확인한 뒤 다시 열어 주세요.'));
+    else showError('전체 링크와 인터넷 연결을 확인한 뒤 다시 열어 주세요.');
+  });
 })();
