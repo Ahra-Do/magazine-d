@@ -6,6 +6,28 @@
   const status = document.getElementById('status');
   const retry = document.getElementById('retry');
   const reader = document.getElementById('reader');
+  const stepLine = document.getElementById('step');
+  const helpLine = document.getElementById('help');
+  const external = document.getElementById('external');
+  const ua = navigator.userAgent;
+  function step(text) { if (stepLine) stepLine.textContent = text; }
+  function offerExternal() {
+    if (!external || !helpLine) return;
+    const here = location.href;
+    if (/KAKAOTALK/i.test(ua)) {
+      external.href = 'kakaotalk://web/openExternal?url=' + encodeURIComponent(here);
+      external.hidden = false;
+      helpLine.textContent = '오래 걸리면 아래 버튼으로 기본 브라우저에서 열어 주세요.';
+    } else if (/Android/i.test(ua)) {
+      external.href = 'intent://' + here.replace(/^https?:\/\//, '') + '#Intent;scheme=https;package=com.android.chrome;end';
+      external.hidden = false;
+      helpLine.textContent = '오래 걸리면 아래 버튼으로 Chrome에서 열어 주세요.';
+    } else {
+      helpLine.textContent = '오래 걸리면 오른쪽 위(또는 아래) ··· 메뉴에서\n‘외부 브라우저로 열기’ 또는 ‘Safari로 열기’를 눌러 주세요.';
+    }
+    helpLine.hidden = false;
+  }
+  setTimeout(() => { if (!gate.hidden) offerExternal(); }, 12000);
   const base = new URL('./', location.href);
   const workerURL = new URL('vault-worker.js', base);
   const sessionBytes = crypto.getRandomValues(new Uint8Array(24));
@@ -23,6 +45,7 @@
   }
 
   function showError(message) {
+    offerExternal();
     heading.textContent = '링크를 열 수 없습니다';
     status.textContent = message;
     retry.hidden = false;
@@ -134,9 +157,10 @@
     }
     const inApp = /KAKAOTALK|Instagram|FBAN|FBAV|FB_IAB|Line\/|NAVER\(inapp|DaumApps|everytimeApp|Whale\/.*inapp/i.test(navigator.userAgent);
     if (!navigator.serviceWorker || inApp || fragment.get('direct') === '1') {
-      await startWithoutWorker();
+      try { await startWithoutWorker(); } catch (error) { fallbackFailed(error); }
       return;
     }
+    step('1/4 준비 중 (W)');
     const response = await fetch(new URL('config.json', base), { cache: 'no-store', credentials: 'omit' });
     if (!response.ok) throw new Error('CONFIG');
     config = await response.json();
@@ -245,6 +269,7 @@
       fallbackPhotos(view);
       fallbackFonts(view).catch(() => {});
     }, { once: true });
+    step('4/4 화면 여는 중');
     reader.src = page + (hash || '');
   }
 
@@ -301,11 +326,13 @@
     view.head.appendChild(style);
   }
 
-  function fallbackFailed() {
+  function fallbackFailed(error) {
     showError('콘텐츠를 불러오지 못했습니다.\n연결을 확인한 뒤 다시 열어 주세요.');
+    step('오류: ' + ((error && (error.message || error.name)) || '알 수 없음'));
   }
 
   async function startWithoutWorker() {
+    step('1/4 설정 확인 중 (D)');
     if (!crypto.subtle) throw new Error('CRYPTO');
     if (!config) {
       const response = await fetch(new URL('config.json', base), { cache: 'no-store', credentials: 'omit' });
@@ -315,7 +342,9 @@
     const raw = Uint8Array.from(atob(key.replaceAll('-', '+').replaceAll('_', '/') + '='), c => c.charCodeAt(0));
     fallbackState = { blobs: new Map(), files: {}, fontRules: [] };
     fallbackState.key = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['decrypt']);
+    step('2/4 목차 여는 중');
     const manifest = JSON.parse(new TextDecoder().decode(await fallbackDecrypt(config.manifest, '__manifest__')));
+    step('3/4 페이지 준비 중');
     fallbackState.files = manifest.files;
     const start = new URLSearchParams(location.hash.slice(1)).get('page');
     await fallbackPage(manifest.entry || 'index.html', start && /^[A-Za-z0-9_-]{1,40}$/.test(start) ? '#' + start : '');
@@ -330,7 +359,7 @@
   });
   start().catch(() => {
     // If the service-worker path fails, try decrypting directly in this page once.
-    if (key && !fallbackState) startWithoutWorker().catch(() => showError('전체 링크와 인터넷 연결을 확인한 뒤 다시 열어 주세요.'));
+    if (key && !fallbackState) startWithoutWorker().catch(fallbackFailed);
     else showError('전체 링크와 인터넷 연결을 확인한 뒤 다시 열어 주세요.');
   });
 })();
