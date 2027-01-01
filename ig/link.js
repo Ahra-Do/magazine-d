@@ -145,7 +145,7 @@
   }
 
   async function start() {
-    if (!window.isSecureContext || !crypto.subtle) {
+    if (!window.isSecureContext && !(window.crypto && crypto.getRandomValues)) {
       showError('이 브라우저에서는 링크를 열 수 없습니다.\nSafari 또는 Chrome에서 전체 링크를 열어 주세요.');
       return;
     }
@@ -156,7 +156,7 @@
       return;
     }
     const inApp = /KAKAOTALK|Instagram|FBAN|FBAV|FB_IAB|Line\/|NAVER\(inapp|DaumApps|everytimeApp|Whale\/.*inapp/i.test(navigator.userAgent);
-    if (!navigator.serviceWorker || inApp || fragment.get('direct') === '1') {
+    if (!navigator.serviceWorker || !window.crypto || !crypto.subtle || inApp || fragment.get('direct') === '1') {
       try { await startWithoutWorker(); } catch (error) { fallbackFailed(error); }
       return;
     }
@@ -186,18 +186,135 @@
   // Their web views have no service workers, so decrypt in this page instead and
   // show the magazine from blob: URLs. Photos are decrypted progressively,
   // visible pages first.
+  // Minimal AES-256 (encrypt direction) + GCM counter-mode decryption, used only
+  // when the browser's WebCrypto never answers (seen in some iOS in-app browsers).
+  const JsAes = (() => {
+    const S = new Uint8Array(256), T0 = new Uint32Array(256), T1 = new Uint32Array(256), T2 = new Uint32Array(256), T3 = new Uint32Array(256);
+    const rotl8 = (x, n) => ((x << n) | (x >>> (8 - n))) & 0xff;
+    let p = 1, q = 1;
+    do {
+      p = (p ^ (p << 1) ^ (p & 0x80 ? 0x1b : 0)) & 0xff;
+      q ^= q << 1; q ^= q << 2; q ^= q << 4; q &= 0xff; if (q & 0x80) q ^= 0x09;
+      S[p] = (q ^ rotl8(q, 1) ^ rotl8(q, 2) ^ rotl8(q, 3) ^ rotl8(q, 4) ^ 0x63) & 0xff;
+    } while (p !== 1);
+    S[0] = 0x63;
+    for (let a = 0; a < 256; a++) {
+      const s = S[a], s2 = ((s << 1) ^ (s & 0x80 ? 0x1b : 0)) & 0xff, s3 = s2 ^ s;
+      const t = ((s2 << 24) | (s << 16) | (s << 8) | s3) >>> 0;
+      T0[a] = t; T1[a] = ((t >>> 8) | (t << 24)) >>> 0; T2[a] = ((t >>> 16) | (t << 16)) >>> 0; T3[a] = ((t >>> 24) | (t << 8)) >>> 0;
+    }
+    function expand(key) {
+      const w = new Uint32Array(60);
+      for (let i = 0; i < 8; i++) w[i] = ((key[4 * i] << 24) | (key[4 * i + 1] << 16) | (key[4 * i + 2] << 8) | key[4 * i + 3]) >>> 0;
+      let rcon = 1;
+      for (let i = 8; i < 60; i++) {
+        let t = w[i - 1];
+        if (i % 8 === 0) {
+          t = ((t << 8) | (t >>> 24)) >>> 0;
+          t = ((S[t >>> 24] << 24) | (S[(t >>> 16) & 255] << 16) | (S[(t >>> 8) & 255] << 8) | S[t & 255]) >>> 0;
+          t = (t ^ (rcon << 24)) >>> 0; rcon = ((rcon << 1) ^ (rcon & 0x80 ? 0x1b : 0)) & 0xff;
+        } else if (i % 8 === 4) {
+          t = ((S[t >>> 24] << 24) | (S[(t >>> 16) & 255] << 16) | (S[(t >>> 8) & 255] << 8) | S[t & 255]) >>> 0;
+        }
+        w[i] = (w[i - 8] ^ t) >>> 0;
+      }
+      return w;
+    }
+    function block(w, i0, i1, i2, i3, out) {
+      let s0 = i0 ^ w[0], s1 = i1 ^ w[1], s2 = i2 ^ w[2], s3 = i3 ^ w[3];
+      for (let r = 1; r < 14; r++) {
+        const k = 4 * r;
+        const t0 = T0[s0 >>> 24] ^ T1[(s1 >>> 16) & 255] ^ T2[(s2 >>> 8) & 255] ^ T3[s3 & 255] ^ w[k];
+        const t1 = T0[s1 >>> 24] ^ T1[(s2 >>> 16) & 255] ^ T2[(s3 >>> 8) & 255] ^ T3[s0 & 255] ^ w[k + 1];
+        const t2 = T0[s2 >>> 24] ^ T1[(s3 >>> 16) & 255] ^ T2[(s0 >>> 8) & 255] ^ T3[s1 & 255] ^ w[k + 2];
+        const t3 = T0[s3 >>> 24] ^ T1[(s0 >>> 16) & 255] ^ T2[(s1 >>> 8) & 255] ^ T3[s2 & 255] ^ w[k + 3];
+        s0 = t0; s1 = t1; s2 = t2; s3 = t3;
+      }
+      out[0] = ((S[s0 >>> 24] << 24) | (S[(s1 >>> 16) & 255] << 16) | (S[(s2 >>> 8) & 255] << 8) | S[s3 & 255]) ^ w[56];
+      out[1] = ((S[s1 >>> 24] << 24) | (S[(s2 >>> 16) & 255] << 16) | (S[(s3 >>> 8) & 255] << 8) | S[s0 & 255]) ^ w[57];
+      out[2] = ((S[s2 >>> 24] << 24) | (S[(s3 >>> 16) & 255] << 16) | (S[(s0 >>> 8) & 255] << 8) | S[s1 & 255]) ^ w[58];
+      out[3] = ((S[s3 >>> 24] << 24) | (S[(s0 >>> 16) & 255] << 16) | (S[(s1 >>> 8) & 255] << 8) | S[s2 & 255]) ^ w[59];
+    }
+    // bytes = nonce(12) || ciphertext || tag(16); returns the plaintext ArrayBuffer (tag not checked).
+    function gcmDecrypt(w, bytes) {
+      const n = bytes.subarray(0, 12), data = bytes.subarray(12, bytes.length - 16), out = new Uint8Array(data.length);
+      const i0 = ((n[0] << 24) | (n[1] << 16) | (n[2] << 8) | n[3]) >>> 0, i1 = ((n[4] << 24) | (n[5] << 16) | (n[6] << 8) | n[7]) >>> 0, i2 = ((n[8] << 24) | (n[9] << 16) | (n[10] << 8) | n[11]) >>> 0;
+      const ks = new Int32Array(4);
+      for (let off = 0, ctr = 2; off < data.length; off += 16, ctr++) {
+        block(w, i0, i1, i2, ctr >>> 0, ks);
+        const end = Math.min(16, data.length - off);
+        for (let j = 0; j < end; j++) out[off + j] = data[off + j] ^ ((ks[j >> 2] >>> (24 - 8 * (j & 3))) & 0xff);
+      }
+      return out.buffer;
+    }
+    return { expand, gcmDecrypt };
+  })();
+
+  function within(promise, ms, code) {
+    return Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(code || 'SLOW')), ms))]);
+  }
+
+  function xhrBytes(url) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', url);
+      xhr.responseType = 'arraybuffer';
+      xhr.timeout = 30000;
+      xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve(new Uint8Array(xhr.response)) : reject(new Error('HTTP' + xhr.status));
+      xhr.onerror = () => reject(new Error('NET-XHR'));
+      xhr.ontimeout = () => reject(new Error('TIMEOUT-XHR'));
+      xhr.send();
+    });
+  }
+
+  async function getBytes(relative) {
+    let lastError;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try { return await getBytesOnce(relative); }
+      catch (error) {
+        lastError = error;
+        if (/^HTTP4/.test(error.message)) break;
+        await new Promise(resolve => setTimeout(resolve, 800 * (attempt + 1)));
+      }
+    }
+    throw lastError;
+  }
+
+  async function getBytesOnce(relative) {
+    const url = new URL(relative, base).href;
+    if (fallbackState.useXhr) return xhrBytes(url);
+    try {
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = setTimeout(() => controller && controller.abort(), 15000);
+      const response = await within(fetch(url, { credentials: 'omit', signal: controller ? controller.signal : undefined }), 16000, 'TIMEOUT-FETCH');
+      clearTimeout(timer);
+      if (!response.ok) throw new Error('HTTP' + response.status);
+      return new Uint8Array(await within(response.arrayBuffer(), 30000, 'TIMEOUT-BODY'));
+    } catch (error) {
+      if (/^HTTP/.test(error.message)) throw error;
+      fallbackState.useXhr = true;
+      return xhrBytes(url);
+    }
+  }
+
   const BLANK = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
   let fallbackState;
 
   async function fallbackDecrypt(cipher, name) {
-    const response = await fetch(new URL(cipher, base), { cache: 'force-cache', credentials: 'omit' });
-    if (!response.ok) throw new Error('FETCH');
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bytes = await getBytes(cipher);
     if (bytes.length < 28) throw new Error('CIPHER');
-    return crypto.subtle.decrypt({
-      name: 'AES-GCM', iv: bytes.subarray(0, 12), tagLength: 128,
-      additionalData: new TextEncoder().encode(`ARDONG-LINK-V1:${config.build}:${name}`)
-    }, fallbackState.key, bytes.subarray(12));
+    if (!fallbackState.jsKey) {
+      try {
+        return await within(crypto.subtle.decrypt({
+          name: 'AES-GCM', iv: bytes.subarray(0, 12), tagLength: 128,
+          additionalData: new TextEncoder().encode(`ARDONG-LINK-V1:${config.build}:${name}`)
+        }, fallbackState.key, bytes.subarray(12)), 8000, 'SLOW-CRYPTO');
+      } catch (error) {
+        if (error.message !== 'SLOW-CRYPTO') throw error;
+        fallbackState.jsKey = JsAes.expand(fallbackState.raw);
+      }
+    }
+    return JsAes.gcmDecrypt(fallbackState.jsKey, bytes);
   }
 
   function fallbackResolve(fromPath, ref) {
@@ -332,17 +449,19 @@
   }
 
   async function startWithoutWorker() {
-    step('1/4 설정 확인 중 (D)');
-    if (!crypto.subtle) throw new Error('CRYPTO');
-    if (!config) {
-      const response = await fetch(new URL('config.json', base), { cache: 'no-store', credentials: 'omit' });
-      if (!response.ok) throw new Error('CONFIG');
-      config = await response.json();
-    }
-    const raw = Uint8Array.from(atob(key.replaceAll('-', '+').replaceAll('_', '/') + '='), c => c.charCodeAt(0));
     fallbackState = { blobs: new Map(), files: {}, fontRules: [] };
-    fallbackState.key = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['decrypt']);
-    step('2/4 목차 여는 중');
+    step('1/4 설정 받는 중 (D)');
+    if (!config) config = JSON.parse(new TextDecoder().decode(await getBytes('config.json?t=' + Date.now())));
+    step('1/4 열쇠 준비 중 (D' + (fallbackState.useXhr ? 'X' : '') + ')');
+    const raw = Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/') + '='), c => c.charCodeAt(0));
+    fallbackState.raw = raw;
+    try {
+      if (!window.crypto || !crypto.subtle || /(^|&)js=1(&|$)/.test(location.hash.slice(1))) throw new Error('SLOW-CRYPTO');
+      fallbackState.key = await within(crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['decrypt']), 4000, 'SLOW-CRYPTO');
+    } catch (_) {
+      fallbackState.jsKey = JsAes.expand(raw);
+    }
+    step('2/4 목차 여는 중 (D' + (fallbackState.useXhr ? 'X' : '') + (fallbackState.jsKey ? 'J' : '') + ')');
     const manifest = JSON.parse(new TextDecoder().decode(await fallbackDecrypt(config.manifest, '__manifest__')));
     step('3/4 페이지 준비 중');
     fallbackState.files = manifest.files;
