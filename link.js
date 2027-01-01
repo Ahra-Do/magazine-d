@@ -132,7 +132,8 @@
       showError('전달받은 전체 링크로 열어 주세요.\n주소의 # 뒤에 있는 내용까지 필요합니다.');
       return;
     }
-    if (!navigator.serviceWorker || fragment.get('direct') === '1') {
+    const inApp = /KAKAOTALK|Instagram|FBAN|FBAV|FB_IAB|Line\/|NAVER\(inapp|DaumApps|everytimeApp|Whale\/.*inapp/i.test(navigator.userAgent);
+    if (!navigator.serviceWorker || inApp || fragment.get('direct') === '1') {
       await startWithoutWorker();
       return;
     }
@@ -140,9 +141,10 @@
     if (!response.ok) throw new Error('CONFIG');
     config = await response.json();
     if (config.version !== 1 || typeof config.build !== 'string') throw new Error('CONFIG');
-    registration = await navigator.serviceWorker.register(workerURL, { scope: base.pathname, updateViaCache: 'none' });
-    await navigator.serviceWorker.ready;
-    await controlled();
+    const within = (promise, ms) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('SLOW')), ms))]);
+    registration = await within(navigator.serviceWorker.register(workerURL, { scope: base.pathname, updateViaCache: 'none' }), 8000);
+    await within(navigator.serviceWorker.ready, 8000);
+    await within(controlled(), 8000);
     const result = await unlock();
     const entry = result.entry;
     if (typeof entry !== 'string' || entry.startsWith('/') || entry.includes('..') || /[?#\\]/.test(entry)) throw new Error('ENTRY');
@@ -192,6 +194,7 @@
       let body = await fallbackDecrypt(file.cipher, path);
       if (file.mime.startsWith('text/css')) {
         let css = new TextDecoder().decode(body);
+        css = css.replace(/@font-face\s*\{[^}]*\}/g, rule => { fallbackState.fontRules.push({ rule, from: path }); return ''; });
         const refs = [...new Set([...css.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/gi)].map(m => m[1]))];
         for (const ref of refs) {
           const target = fallbackResolve(path, ref);
@@ -209,11 +212,11 @@
     const file = fallbackState.files[path];
     const html = new TextDecoder().decode(await fallbackDecrypt(file.cipher, path));
     const doc = new DOMParser().parseFromString(html, 'text/html');
-    for (const node of doc.querySelectorAll('link[href], script[src]')) {
+    await Promise.all([...doc.querySelectorAll('link[href], script[src]')].map(async node => {
       const attr = node.hasAttribute('src') ? 'src' : 'href';
       const target = fallbackResolve(path, node.getAttribute(attr));
       if (target) node.setAttribute(attr, await fallbackBlob(target.path));
-    }
+    }));
     for (const img of doc.querySelectorAll('img[src]')) {
       const target = fallbackResolve(path, img.getAttribute('src'));
       if (!target) continue;
@@ -240,6 +243,7 @@
         fallbackPage(a.getAttribute('data-vault-page'), a.getAttribute('data-vault-hash')).catch(fallbackFailed);
       }, true);
       fallbackPhotos(view);
+      fallbackFonts(view).catch(() => {});
     }, { once: true });
     reader.src = page + (hash || '');
   }
@@ -261,6 +265,42 @@
     for (let i = 0; i < 4; i++) run();
   }
 
+  function fontRangeUsed(rule, used) {
+    const match = /unicode-range\s*:\s*([^;}]+)/i.exec(rule);
+    if (!match) return true;
+    return match[1].split(',').some(part => {
+      const token = part.trim().replace(/^u\+/i, '');
+      let [lo, hi] = token.split('-');
+      if (hi === undefined) { hi = lo.replace(/\?/g, 'F'); lo = lo.replace(/\?/g, '0'); }
+      const a = parseInt(lo, 16), b = parseInt(hi, 16);
+      if (Number.isNaN(a) || Number.isNaN(b)) return true;
+      for (const code of used) if (code >= a && code <= b) return true;
+      return false;
+    });
+  }
+
+  async function fallbackFonts(view) {
+    const used = new Set();
+    for (const ch of (view.body ? view.body.textContent : '')) used.add(ch.codePointAt(0));
+    const needed = fallbackState.fontRules.filter(item => !item.done && fontRangeUsed(item.rule, used));
+    let next = 0;
+    async function work() {
+      while (next < needed.length) {
+        const item = needed[next++];
+        let rule = item.rule;
+        for (const m of [...rule.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/gi)]) {
+          const target = fallbackResolve(item.from, m[1]);
+          if (target) rule = rule.split(m[1]).join(await fallbackBlob(target.path));
+        }
+        item.resolved = rule; item.done = true;
+      }
+    }
+    await Promise.all(Array.from({ length: 6 }, work));
+    const style = view.createElement('style');
+    style.textContent = fallbackState.fontRules.filter(item => item.resolved).map(item => item.resolved).join('\n');
+    view.head.appendChild(style);
+  }
+
   function fallbackFailed() {
     showError('콘텐츠를 불러오지 못했습니다.\n연결을 확인한 뒤 다시 열어 주세요.');
   }
@@ -273,7 +313,7 @@
       config = await response.json();
     }
     const raw = Uint8Array.from(atob(key.replaceAll('-', '+').replaceAll('_', '/') + '='), c => c.charCodeAt(0));
-    fallbackState = { blobs: new Map(), files: {} };
+    fallbackState = { blobs: new Map(), files: {}, fontRules: [] };
     fallbackState.key = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['decrypt']);
     const manifest = JSON.parse(new TextDecoder().decode(await fallbackDecrypt(config.manifest, '__manifest__')));
     fallbackState.files = manifest.files;
