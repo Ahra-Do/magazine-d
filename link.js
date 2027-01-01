@@ -10,7 +10,12 @@
   const helpLine = document.getElementById('help');
   const external = document.getElementById('external');
   const ua = navigator.userAgent;
-  function step(text) { if (stepLine) stepLine.textContent = text; }
+  const startedAt = Date.now();
+  let stepText = '', noteText = '';
+  function paintStep() { if (stepLine) stepLine.textContent = stepText + (noteText ? ' · ' + noteText : '') + ' · ' + Math.round((Date.now() - startedAt) / 1000) + 's'; }
+  function step(text) { stepText = text; noteText = ''; paintStep(); }
+  function note(text) { noteText = text; paintStep(); }
+  const ticker = setInterval(() => { if (gate.hidden) clearInterval(ticker); else paintStep(); }, 1000);
   function offerExternal() {
     if (!external || !helpLine) return;
     const here = location.href;
@@ -259,7 +264,8 @@
       const xhr = new XMLHttpRequest();
       xhr.open('GET', url);
       xhr.responseType = 'arraybuffer';
-      xhr.timeout = 30000;
+      xhr.timeout = 12000;
+      note('X ' + url.split('/').pop().slice(0, 14));
       xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve(new Uint8Array(xhr.response)) : reject(new Error('HTTP' + xhr.status));
       xhr.onerror = () => reject(new Error('NET-XHR'));
       xhr.ontimeout = () => reject(new Error('TIMEOUT-XHR'));
@@ -270,6 +276,7 @@
   async function getBytes(relative) {
     let lastError;
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) note('재시도 ' + attempt);
       try { return await getBytesOnce(relative); }
       catch (error) {
         lastError = error;
@@ -285,13 +292,18 @@
     if (fallbackState.useXhr) return xhrBytes(url);
     try {
       const controller = typeof AbortController === 'function' ? new AbortController() : null;
-      const timer = setTimeout(() => controller && controller.abort(), 15000);
-      const response = await within(fetch(url, { credentials: 'omit', signal: controller ? controller.signal : undefined }), 16000, 'TIMEOUT-FETCH');
+      const timer = setTimeout(() => controller && controller.abort(), 8000);
+      note('F ' + url.split('/').pop().slice(0, 14));
+      const response = await within(fetch(url, { credentials: 'omit', signal: controller ? controller.signal : undefined }), 9000, 'TIMEOUT-FETCH');
       clearTimeout(timer);
+      note('F 응답 ' + response.status);
       if (!response.ok) throw new Error('HTTP' + response.status);
-      return new Uint8Array(await within(response.arrayBuffer(), 30000, 'TIMEOUT-BODY'));
+      const bytes = new Uint8Array(await within(response.arrayBuffer(), 20000, 'TIMEOUT-BODY'));
+      note('F 받음 ' + bytes.length);
+      return bytes;
     } catch (error) {
       if (/^HTTP/.test(error.message)) throw error;
+      note('F 실패 ' + (error.message || error.name));
       fallbackState.useXhr = true;
       return xhrBytes(url);
     }
